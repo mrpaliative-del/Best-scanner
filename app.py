@@ -14,13 +14,135 @@ app = FastAPI(
     title="SolveEase FlashScore Feed Scanner",
     version="1.0.0",
     description=(
-        "Semi-automatic parser for user-supplied FlashScore text feeds. "
-        "A fixture-only feed cannot verify performance rules or produce PASS decisions."
+        "Semi-automatic FlashScore scanner with a pre-prediction league and odds eligibility gate. "
+        "Fixture-only feeds cannot verify performance rules or produce PASS decisions."
     ),
 )
 
 SCAN_TOKEN = os.getenv("SCAN_TOKEN", "").strip()
 MAX_FEED_BYTES = int(os.getenv("MAX_FEED_BYTES", "500000"))
+MIN_ODDS = 1.25
+REQUIRED_MARKETS = ("1X", "12", "OVER_1_5")
+
+
+def _market_odds_for(fixture: dict[str, Any]) -> dict[str, Any]:
+    """Read only explicit prices for the three required markets.
+
+    FlashScore's ordinary 1X2 triplet is deliberately NOT converted into
+    1X / 12 / Over 1.5 prices because those are different markets.
+    """
+    supplied = fixture.get("market_odds") or fixture.get("odds_markets") or {}
+    if not isinstance(supplied, dict):
+        supplied = {}
+    aliases = {
+        "1X": ("1X", "1x", "double_chance_1x", "odds_1x"),
+        "12": ("12", "double_chance_12", "odds_12"),
+        "OVER_1_5": ("OVER_1_5", "over_1_5", "over 1.5", "odds_over_1_5"),
+    }
+    result: dict[str, Any] = {}
+    for market, keys in aliases.items():
+        value = None
+        for key in keys:
+            if key in supplied:
+                value = supplied[key]
+                break
+            if key in fixture:
+                value = fixture[key]
+                break
+        result[market] = value
+    return result
+
+
+def _league_exclusion_reason(competition: str, fixture: dict[str, Any]) -> str | None:
+    """Conservative name/metadata checks; ambiguous league identity is REVIEW."""
+    name = (competition or "").casefold()
+    import re
+
+    if any(term in name for term in ("women", "woman", "ladies", "female")):
+        return "EXCLUDED_WOMENS_LEAGUE"
+    if re.search(r"\b(u\s?\d{2}|under\s?\d{2}|youth|junior|academy|reserve youth)\b", name):
+        return "EXCLUDED_YOUTH_OR_JUNIOR_LEAGUE"
+    if any(term in name for term in ("amateur", "recreational", "non-league amateur")):
+        return "EXCLUDED_AMATEUR_LEAGUE"
+    if fixture.get("professional_status") in ("amateur", "non_professional"):
+        return "EXCLUDED_AMATEUR_LEAGUE"
+    if fixture.get("league_reliable") is False or fixture.get("results_consistent") is False:
+        return "EXCLUDED_UNRELIABLE_OR_INCONSISTENT_LEAGUE"
+    return None
+
+
+def apply_pre_prediction_eligibility(fixtures: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Apply league and minimum-odds gates before any prediction rules."""
+    for fixture in fixtures:
+        if fixture.get("decision") == "EXCLUDE":
+            fixture["eligibility"] = "EXCLUDED"
+            continue
+
+        league_reason = _league_exclusion_reason(str(fixture.get("competition", "")), fixture)
+        if league_reason:
+            fixture["decision"] = "EXCLUDE"
+            fixture["eligibility"] = "EXCLUDED"
+            fixture["reason"] = league_reason
+            continue
+
+        prices = _market_odds_for(fixture)
+        fixture["required_market_odds"] = prices
+        missing = [market for market, price in prices.items() if price is None]
+        invalid = []
+        below_minimum = []
+        for market, price in prices.items():
+            if price is None:
+                continue
+            try:
+                number = float(price)
+            except (TypeError, ValueError):
+                invalid.append(market)
+                continue
+            if number <= 1.0:
+                invalid.append(market)
+            elif number < MIN_ODDS:
+                below_minimum.append(market)
+
+        if missing:
+            fixture["decision"] = "EXCLUDE"
+            fixture["eligibility"] = "EXCLUDED"
+            fixture["reason"] = (
+                "Missing prices for required markets: " + ", ".join(missing)
+                + ". A 1X2 odds triplet cannot replace 1X, 12 or Over 1.5 prices."
+            )
+        elif invalid:
+            fixture["decision"] = "EXCLUDE"
+            fixture["eligibility"] = "EXCLUDED"
+            fixture["reason"] = "Invalid odds for: " + ", ".join(invalid) + "."
+        elif below_minimum:
+            fixture["decision"] = "EXCLUDE"
+            fixture["eligibility"] = "EXCLUDED"
+            fixture["reason"] = (
+                f"Odds below minimum {MIN_ODDS:.2f} for: " + ", ".join(below_minimum) + "."
+            )
+        elif fixture.get("professional_status") not in ("professional", "pro"):
+            fixture["decision"] = "REVIEW"
+            fixture["eligibility"] = "REVIEW"
+            fixture["reason"] = (
+                "Required market odds meet the minimum, but men's senior professional "
+                "league status is not verified."
+            )
+        elif fixture.get("league_reliable") is not True or fixture.get("results_consistent") is not True:
+            fixture["decision"] = "REVIEW"
+            fixture["eligibility"] = "REVIEW"
+            fixture["reason"] = (
+                "Required market odds meet the minimum, but league reliability and "
+                "result consistency are not verified."
+            )
+        else:
+            fixture["eligibility"] = "PASS"
+            fixture["decision"] = "REVIEW"
+            fixture["reason"] = (
+                "Pre-prediction eligibility passed. Awaiting the remaining form, "
+                "goals, standings and shot-based rules."
+            )
+    return fixtures
+
 
 PAGE = r'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -31,7 +153,7 @@ PAGE = r'''<!doctype html>
 </style></head><body><main>
 <h1>SolveEase · FlashScore Scanner</h1>
 <p>Paste copied FlashScore fixture text below. The scanner extracts fixtures and reports which records need verified statistics.</p>
-<div class="warn"><b>Important:</b> Fixture text does not contain last-five form, goals averages, shot conversion, standings or goal difference. Fixture-only records remain REVIEW, never PASS.</div>
+<div class="warn"><b>Eligibility first:</b> Every fixture needs separate odds of at least 1.25 for 1X, 12 and Over 1.5. Missing or lower prices exclude that fixture. The ordinary 1X2 odds triplet does not count as these market prices. Women’s, youth/junior and amateur competitions are excluded. Unverified league status or reliability stays REVIEW.</div><p class="muted">After eligibility, the remaining form, goals, standings, goal-difference and shot rules still need verified statistics. Fixture-only data cannot produce a prediction PASS.</p>
 <label for="token">Scan token (only if configured by the administrator)</label><input id="token" type="password" autocomplete="off" placeholder="Enter SCAN_TOKEN">
 <label for="feed">FlashScore text feed</label><textarea id="feed" placeholder="Paste the copied FlashScore text here..."></textarea>
 <label for="date">Optional fixture date override</label><input id="date" type="date">
@@ -98,7 +220,10 @@ def health() -> dict[str, Any]:
         "mode": "semi_automatic_user_supplied_feed",
         "scan_token_required": bool(SCAN_TOKEN),
         "max_feed_bytes": MAX_FEED_BYTES,
-        "decision_policy": "fixture_only_feed_never_passes",
+        "decision_policy": "eligibility_gate_before_prediction_rules",
+        "minimum_odds": MIN_ODDS,
+        "required_markets": list(REQUIRED_MARKETS),
+        "note": "1X2 odds are not accepted as substitutes for 1X, 12 or Over 1.5 prices.",
     }
 
 
@@ -121,6 +246,7 @@ async def scan(
             raise HTTPException(status_code=422, detail="date must use YYYY-MM-DD.")
     raw = raw_bytes.decode("utf-8-sig", errors="replace")
     fixtures, metadata = parse_feed(raw, date)
+    fixtures = apply_pre_prediction_eligibility(fixtures)
     decisions: dict[str, int] = {}
     statuses: dict[str, int] = {}
     for fixture in fixtures:
@@ -130,13 +256,22 @@ async def scan(
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "feed_metadata": metadata,
         "fixtures_extracted": len(fixtures),
+        "eligibility_counts": {
+            "PASS": sum(1 for f in fixtures if f.get("eligibility") == "PASS"),
+            "REVIEW": sum(1 for f in fixtures if f.get("eligibility") == "REVIEW"),
+            "EXCLUDED": sum(1 for f in fixtures if f.get("eligibility") == "EXCLUDED"),
+        },
+        "minimum_odds": MIN_ODDS,
+        "required_markets": list(REQUIRED_MARKETS),
         "decision_counts": decisions,
         "status_counts": statuses,
         "fixtures": fixtures,
         "important_limit": (
-            "Fixture text alone cannot verify last-five form, goals scored/conceded, "
-            "shot conversion, league position or goal difference. No fixture is marked PASS. "
-            "A verified statistics join and the complete user-approved rule set are required."
+            "The eligibility gate runs before prediction rules. Fixture-only FlashScore "
+            "text currently supplies 1X2 prices only; it does not supply the required "
+            "1X, 12 and Over 1.5 prices. Those missing prices exclude the fixture. "
+            "Even after eligibility passes, verified last-five form, goals, standings, "
+            "goal difference and shot data are still required before prediction decisions."
         ),
     }
     return JSONResponse(report)
