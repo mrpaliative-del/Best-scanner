@@ -1,0 +1,28 @@
+name: Test FlashScore Scanner
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m py_compile app.py flashscore_ingest.py
+      - name: Parser smoke test
+        run: |
+          python - <<'PY'
+          from flashscore_ingest import parse_feed
+          sample = '''ENGLAND: Premier League\n19:30 Arsenal - Chelsea [1.80|3.50|4.20]\n'''
+          fixtures, meta = parse_feed(sample, '2026-12-20')
+          assert len(fixtures) == 1, (fixtures, meta)
+          assert fixtures[0]['home_team'] == 'Arsenal'
+          assert fixtures[0]['away_team'] == 'Chelsea'
+          assert fixtures[0]['decision'] == 'REVIEW'
+          print('Parser smoke test passed')
+          PY
