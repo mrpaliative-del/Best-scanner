@@ -12,7 +12,7 @@ from flashscore_ingest import parse_feed
 
 app = FastAPI(
     title="SolveEase FlashScore Feed Scanner",
-    version="1.4.0",
+    version="1.4.1",
     description=(
         "Pre-prediction eligibility scanner. Home Win odds are the only odds gate; "
         "competition identity and reliability must be verified separately."
@@ -63,6 +63,12 @@ def _team_exclusion_reason(fixture: dict[str, Any]) -> str | None:
         return "Women's team or competition detected."
     if re.search(r"(?:\b(?:u\s?1[789]|u\s?2[013]|under\s?\d{2}|u23|u21|u19)\b|\b(jong|youth|academy|reserves?|b team)\b)", teams):
         return "Youth, reserve or development team detected."
+    # Many reserve sides use a terminal 'B' (e.g. a long-form club name + B).
+    # Avoid treating a generic label such as 'Team B' as a reserve side.
+    for team in (fixture.get("home_team"), fixture.get("away_team")):
+        team_name = str(team or "").strip()
+        if re.search(r"\sB$", team_name, re.I) and len(team_name.rsplit(" ", 1)[0]) >= 8:
+            return "Likely B/reserve team suffix detected; manual confirmation required."
     # A terminal W is a common FlashScore women's-team suffix; avoid matching words containing w.
     if re.search(r"\b(?:w|wfc)$", str(fixture.get("home_team") or "").strip().casefold()) or re.search(r"\b(?:w|wfc)$", str(fixture.get("away_team") or "").strip().casefold()):
         return "Women's team suffix detected."
@@ -110,7 +116,7 @@ def apply_pre_prediction_eligibility(fixtures: list[dict[str, Any]]) -> list[dic
         except (TypeError, ValueError):
             price, valid_price = None, False
         if not valid_price:
-            fixture.update(eligibility="EXCLUDED", decision="EXCLUDED", prediction_status="NOT_EVALUATED", reason="Missing or invalid Home Win odds.")
+            fixture.update(eligibility="REVIEW", decision="REVIEW", prediction_status="NOT_STARTED", reason="Home Win odds are missing or invalid; the fixture cannot be excluded or approved until the price is verified.")
             continue
         if price < MIN_ODDS:
             fixture.update(eligibility="EXCLUDED", decision="EXCLUDED", prediction_status="NOT_EVALUATED", reason=f"Home Win odds {price:.2f} are below the 1.25 minimum.")
@@ -144,7 +150,7 @@ PAGE = r'''<!doctype html>
 </style></head><body><main>
 <h1>SolveEase · FlashScore Scanner</h1>
 <p>Paste copied FlashScore fixture text below. The scanner extracts fixtures and reports which records need verified statistics.</p>
-<div class="warn"><b>Eligibility first:</b> Only Home Win (1) odds of at least 1.25 are required at this stage. 1X, 12 and Over 1.5 are reserved for the prediction engine. Women’s, youth/reserve and amateur fixtures are excluded. Unverified professional status, league reliability or competition-to-team assignment stays REVIEW.</div><p class="muted">After eligibility, the remaining form, goals, standings, goal-difference and shot rules still need verified statistics. Fixture-only data cannot produce a prediction PASS.</p>
+<div class="warn"><b>Eligibility first:</b> Only verified Home Win (1) odds of at least 1.25 are required at this stage. 1X, 12 and Over 1.5 are reserved for the prediction engine. Women’s, youth/reserve and amateur fixtures are excluded. Missing odds or unverified professional status, league reliability or competition-to-team assignment stays REVIEW; missing evidence is not an automatic exclusion.</div><p class="muted">After eligibility, the remaining form, goals, standings, goal-difference and shot rules still need verified statistics. Fixture-only data cannot produce a prediction PASS.</p>
 <label for="token">Scan token (only if configured by the administrator)</label><input id="token" type="password" autocomplete="off" placeholder="Enter SCAN_TOKEN">
 <label for="feed">FlashScore text feed</label><textarea id="feed" placeholder="Paste the copied FlashScore text here..."></textarea>
 <label for="date">Optional fixture date override</label><input id="date" type="date">
@@ -218,7 +224,7 @@ def health() -> dict[str, Any]:
         "required_markets": [],
         "verified_pro_competitions_configured": sorted(VERIFIED_PRO_COMPETITIONS),
         "verified_reliable_competitions_configured": sorted(VERIFIED_RELIABLE_COMPETITIONS),
-        "note": "1X, 12 and Over 1.5 are not pre-prediction odds gates. Competition identity and reliability must be verified separately.",
+        "note": "1X, 12 and Over 1.5 are not pre-prediction odds gates. Missing Home Win odds produce REVIEW, not EXCLUDED. Competition identity and reliability must be verified separately.",
     }
 
 
@@ -265,8 +271,8 @@ async def scan(
         "fixtures": fixtures,
         "important_limit": (
             "ELIGIBLE means only that pre-prediction gates passed; it is not a prediction. "
-            "Home Win odds >= 1.25 are the only odds gate. Competition-to-team assignment, "
-            "professional status and league reliability require explicit verification. "
+            "Home Win odds >= 1.25 are the only odds gate. Missing odds are REVIEW, not EXCLUDED. "
+            "Competition-to-team assignment, professional status and league reliability require explicit verification. "
             "The form, goals, standings, goal-difference and shot rules still require "
             "verified statistics before the predictive engine can issue a result."
         ),
