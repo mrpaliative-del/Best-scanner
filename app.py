@@ -12,49 +12,40 @@ from flashscore_ingest import parse_feed
 
 app = FastAPI(
     title="SolveEase FlashScore Feed Scanner",
-    version="1.0.0",
+    version="1.2.0",
     description=(
-        "Semi-automatic FlashScore scanner with a pre-prediction league and odds eligibility gate. "
-        "Fixture-only feeds cannot verify performance rules or produce PASS decisions."
+        "Semi-automatic FlashScore scanner. Pre-prediction eligibility uses competition checks "
+        "and Home Win odds only; prediction markets are reserved for the predictive engine."
     ),
 )
 
 SCAN_TOKEN = os.getenv("SCAN_TOKEN", "").strip()
 MAX_FEED_BYTES = int(os.getenv("MAX_FEED_BYTES", "500000"))
 MIN_ODDS = 1.25
-REQUIRED_MARKETS = ("1X", "12", "OVER_1_5")
 
 
-def _market_odds_for(fixture: dict[str, Any]) -> dict[str, Any]:
-    """Read only explicit prices for the three required markets.
 
-    FlashScore's ordinary 1X2 triplet is deliberately NOT converted into
-    1X / 12 / Over 1.5 prices because those are different markets.
+def _home_win_odds_for(fixture: dict[str, Any]) -> Any:
+    """Return the explicit Home Win (1) price from a FlashScore 1X2 triplet.
+
+    The parser stores 1X2 as [home, draw, away]. Do not derive or substitute
+    1X, 12, or Over 1.5 prices here; those belong to the predictive-engine stage.
     """
-    supplied = fixture.get("market_odds") or fixture.get("odds_markets") or {}
-    if not isinstance(supplied, dict):
-        supplied = {}
-    aliases = {
-        "1X": ("1X", "1x", "double_chance_1x", "odds_1x"),
-        "12": ("12", "double_chance_12", "odds_12"),
-        "OVER_1_5": ("OVER_1_5", "over_1_5", "over 1.5", "odds_over_1_5"),
-    }
-    result: dict[str, Any] = {}
-    for market, keys in aliases.items():
-        value = None
-        for key in keys:
-            if key in supplied:
-                value = supplied[key]
-                break
-            if key in fixture:
-                value = fixture[key]
-                break
-        result[market] = value
-    return result
+    explicit = fixture.get("home_win_odds")
+    if explicit not in (None, ""):
+        return explicit
+    odds = fixture.get("odds_1x2")
+    if isinstance(odds, (list, tuple)) and len(odds) >= 1:
+        return odds[0]
+    if isinstance(odds, dict):
+        for key in ("home", "1", "home_win"):
+            if key in odds:
+                return odds[key]
+    return None
 
 
 def _league_exclusion_reason(competition: str, fixture: dict[str, Any]) -> str | None:
-    """Conservative name/metadata checks; ambiguous league identity is REVIEW."""
+    """Exclude known disallowed competitions; unknown evidence remains REVIEW."""
     name = (competition or "").casefold()
     import re
 
@@ -72,75 +63,69 @@ def _league_exclusion_reason(competition: str, fixture: dict[str, Any]) -> str |
 
 
 def apply_pre_prediction_eligibility(fixtures: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Apply league and minimum-odds gates before any prediction rules."""
+    """Apply competition and Home Win odds gates before prediction evaluation."""
+    # A competition must have at least one upcoming fixture with a valid Home Win
+    # price >= 1.25. This avoids excluding an entire league because one fixture
+    # has a missing price when another fixture in that league is usable.
+    competition_has_qualifying_odds: dict[str, bool] = {}
+    for fixture in fixtures:
+        competition = str(fixture.get("competition") or "UNKNOWN").strip()
+        price = _home_win_odds_for(fixture)
+        try:
+            qualifies = float(price) >= MIN_ODDS and float(price) < 1000
+        except (TypeError, ValueError):
+            qualifies = False
+        key = competition.casefold()
+        competition_has_qualifying_odds[key] = competition_has_qualifying_odds.get(key, False) or qualifies
+
     for fixture in fixtures:
         if fixture.get("decision") == "EXCLUDE":
             fixture["eligibility"] = "EXCLUDED"
+            fixture.setdefault("reason", "Fixture was excluded by the feed parser.")
             continue
 
-        league_reason = _league_exclusion_reason(str(fixture.get("competition", "")), fixture)
+        competition = str(fixture.get("competition") or "UNKNOWN").strip()
+        competition_key = competition.casefold()
+        league_reason = _league_exclusion_reason(competition, fixture)
         if league_reason:
             fixture["decision"] = "EXCLUDE"
             fixture["eligibility"] = "EXCLUDED"
             fixture["reason"] = league_reason
             continue
 
-        prices = _market_odds_for(fixture)
-        fixture["required_market_odds"] = prices
-        missing = [market for market, price in prices.items() if price is None]
-        invalid = []
-        below_minimum = []
-        for market, price in prices.items():
-            if price is None:
-                continue
-            try:
-                number = float(price)
-            except (TypeError, ValueError):
-                invalid.append(market)
-                continue
-            if number <= 1.0:
-                invalid.append(market)
-            elif number < MIN_ODDS:
-                below_minimum.append(market)
+        raw_price = _home_win_odds_for(fixture)
+        fixture["home_win_odds"] = raw_price
+        try:
+            home_price = float(raw_price)
+            odds_valid = 1.0 < home_price < 1000
+        except (TypeError, ValueError):
+            home_price = None
+            odds_valid = False
 
-        if missing:
+        if not competition_has_qualifying_odds.get(competition_key, False):
             fixture["decision"] = "EXCLUDE"
             fixture["eligibility"] = "EXCLUDED"
-            fixture["reason"] = (
-                "Missing prices for required markets: " + ", ".join(missing)
-                + ". A 1X2 odds triplet cannot replace 1X, 12 or Over 1.5 prices."
-            )
-        elif invalid:
+            fixture["reason"] = "League excluded: no fixture in this competition has usable Home Win odds of at least 1.25."
+        elif not odds_valid:
             fixture["decision"] = "EXCLUDE"
             fixture["eligibility"] = "EXCLUDED"
-            fixture["reason"] = "Invalid odds for: " + ", ".join(invalid) + "."
-        elif below_minimum:
+            fixture["reason"] = "Fixture excluded: Home Win odds are missing or invalid."
+        elif home_price < MIN_ODDS:
             fixture["decision"] = "EXCLUDE"
             fixture["eligibility"] = "EXCLUDED"
-            fixture["reason"] = (
-                f"Odds below minimum {MIN_ODDS:.2f} for: " + ", ".join(below_minimum) + "."
-            )
+            fixture["reason"] = f"Fixture excluded: Home Win odds {home_price:.2f} are below the minimum {MIN_ODDS:.2f}."
         elif fixture.get("professional_status") not in ("professional", "pro"):
             fixture["decision"] = "REVIEW"
             fixture["eligibility"] = "REVIEW"
-            fixture["reason"] = (
-                "Required market odds meet the minimum, but men's senior professional "
-                "league status is not verified."
-            )
+            fixture["reason"] = "Home Win odds qualify, but men's senior professional status is not verified."
         elif fixture.get("league_reliable") is not True or fixture.get("results_consistent") is not True:
             fixture["decision"] = "REVIEW"
             fixture["eligibility"] = "REVIEW"
-            fixture["reason"] = (
-                "Required market odds meet the minimum, but league reliability and "
-                "result consistency are not verified."
-            )
+            fixture["reason"] = "Home Win odds qualify, but league reliability and result consistency are not verified."
         else:
             fixture["eligibility"] = "PASS"
             fixture["decision"] = "REVIEW"
-            fixture["reason"] = (
-                "Pre-prediction eligibility passed. Awaiting the remaining form, "
-                "goals, standings and shot-based rules."
-            )
+            fixture["reason"] = "Pre-prediction eligibility passed; awaiting verified team statistics and predictive-engine evaluation."
     return fixtures
 
 
@@ -153,7 +138,7 @@ PAGE = r'''<!doctype html>
 </style></head><body><main>
 <h1>SolveEase · FlashScore Scanner</h1>
 <p>Paste copied FlashScore fixture text below. The scanner extracts fixtures and reports which records need verified statistics.</p>
-<div class="warn"><b>Eligibility first:</b> Every fixture needs separate odds of at least 1.25 for 1X, 12 and Over 1.5. Missing or lower prices exclude that fixture. The ordinary 1X2 odds triplet does not count as these market prices. Women’s, youth/junior and amateur competitions are excluded. Unverified league status or reliability stays REVIEW.</div><p class="muted">After eligibility, the remaining form, goals, standings, goal-difference and shot rules still need verified statistics. Fixture-only data cannot produce a prediction PASS.</p>
+<div class="warn"><b>Eligibility first:</b> The only odds requirement at this stage is Home Win (1) odds of at least 1.25. The scanner reads the first value in the FlashScore 1X2 odds triplet. 1X, 12 and Over 1.5 are deliberately not checked until the predictive-engine stage. Women’s, youth/junior and amateur competitions are excluded. Unverified league status or reliability stays REVIEW.</div><p class="muted">After eligibility, verified form, goals, standings, goal-difference and shot statistics are still needed. Fixture-only data cannot produce a prediction PASS.</p>
 <label for="token">Scan token (only if configured by the administrator)</label><input id="token" type="password" autocomplete="off" placeholder="Enter SCAN_TOKEN">
 <label for="feed">FlashScore text feed</label><textarea id="feed" placeholder="Paste the copied FlashScore text here..."></textarea>
 <label for="date">Optional fixture date override</label><input id="date" type="date">
@@ -163,25 +148,26 @@ PAGE = r'''<!doctype html>
 <p class="muted" id="meta"></p>
 <h2>Fixtures</h2>
 <div class="toolbar" id="filters">
-<button class="secondary active" data-filter="ALL">All</button><button class="secondary" data-filter="REVIEW">Review</button><button class="secondary" data-filter="REJECT">Reject</button><button class="secondary" data-filter="EXCLUDE">Exclude</button>
+<button class="secondary active" data-filter="ELIGIBLE">Eligible only</button><button class="secondary" data-filter="REVIEW">Review</button><button class="secondary" data-filter="EXCLUDED">Excluded</button><button class="secondary" data-filter="ALL">All records</button>
 </div>
 <div class="table-wrap"><table><thead><tr><th>Fixture</th><th>Competition</th><th>Kickoff</th><th>Status</th></tr></thead><tbody id="rows"></tbody></table></div>
 <div class="toolbar"><button id="more" class="secondary" hidden>Show more</button><span id="shown" class="muted"></span></div>
 </section>
 <div id="empty">Waiting for a feed.</div><p id="error" class="error"></p>
 <script>
-let lastResult=null, activeFilter='ALL', showAll=false;
+let lastResult=null, activeFilter='ELIGIBLE', showAll=false;
 const $=id=>document.getElementById(id);
 function esc(value){return String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 function render(){
  if(!lastResult)return;
  const fixtures=Array.isArray(lastResult.fixtures)?lastResult.fixtures:[];
  const counts=lastResult.decision_counts||{};
- const stats=[['Fixtures scanned',lastResult.fixtures_extracted??fixtures.length],['Review',counts.REVIEW||0],['Rejected',counts.REJECT||0],['Excluded',counts.EXCLUDE||0]];
+ const ec=lastResult.eligibility_counts||{};
+ const stats=[['Fixtures scanned',lastResult.fixtures_extracted??fixtures.length],['Eligible',ec.PASS||0],['Review',ec.REVIEW||0],['Excluded',ec.EXCLUDED||0]];
  $('summary').innerHTML=stats.map(([label,value])=>`<div class="stat"><strong>${esc(value)}</strong><span>${esc(label)}</span></div>`).join('');
  const md=lastResult.feed_metadata||{};
  $('meta').textContent=`Date: ${md.feed_date||'not detected'} · Duplicates removed: ${md.duplicate_fixtures_removed||0} · Unparsed time lines: ${(md.unparsed_time_lines||[]).length}`;
- const filtered=fixtures.filter(f=>activeFilter==='ALL'||f.decision===activeFilter);
+ const filtered=fixtures.filter(f=>activeFilter==='ALL'||(activeFilter==='ELIGIBLE'?f.eligibility==='PASS':activeFilter==='EXCLUDED'?f.eligibility==='EXCLUDED':f.eligibility===activeFilter));
  const visible=showAll?filtered:filtered.slice(0,10);
  $('rows').innerHTML=visible.map((f,i)=>`<tr><td class="fixture-name"><b>${esc(f.home_team)} vs ${esc(f.away_team)}</b><details><summary>Why ${esc(f.decision||'REVIEW')}?</summary><div class="muted">${esc(f.reason||'No reason supplied.')}</div></details></td><td>${esc(f.competition)}</td><td>${esc(f.kickoff_local)}</td><td><span class="pill ${String(f.decision||'').toLowerCase()}">${esc(f.decision||'REVIEW')}</span></td></tr>`).join('');
  $('more').hidden=filtered.length<=10||showAll;
@@ -192,7 +178,7 @@ function render(){
 $('run').addEventListener('click',async()=>{
  const feed=$('feed').value;if(!feed.trim()){$('error').textContent='Paste a feed first.';return;}
  $('error').textContent='';$('empty').hidden=false;$('empty').textContent='Scanning…';$('output').hidden=true;$('run').disabled=true;
- try{const headers={'Content-Type':'text/plain; charset=utf-8'};const token=$('token').value;if(token)headers['X-Scan-Token']=token;const date=$('date').value;const response=await fetch(date?('/scan?date='+encodeURIComponent(date)):'/scan',{method:'POST',headers,body:feed});const data=await response.json();if(!response.ok)throw new Error(data.detail||'Request failed');lastResult=data;activeFilter='ALL';showAll=false;document.querySelectorAll('#filters button').forEach(b=>b.classList.toggle('active',b.dataset.filter==='ALL'));$('download').disabled=false;render();}
+ try{const headers={'Content-Type':'text/plain; charset=utf-8'};const token=$('token').value;if(token)headers['X-Scan-Token']=token;const date=$('date').value;const response=await fetch(date?('/scan?date='+encodeURIComponent(date)):'/scan',{method:'POST',headers,body:feed});const data=await response.json();if(!response.ok)throw new Error(data.detail||'Request failed');lastResult=data;activeFilter='ELIGIBLE';showAll=false;document.querySelectorAll('#filters button').forEach(b=>b.classList.toggle('active',b.dataset.filter==='ELIGIBLE'));$('download').disabled=false;render();}
  catch(e){$('empty').hidden=false;$('empty').textContent='Scan could not be completed.';$('error').textContent='Scan failed: '+e.message;}
  finally{$('run').disabled=false;}
 });
@@ -221,9 +207,10 @@ def health() -> dict[str, Any]:
         "scan_token_required": bool(SCAN_TOKEN),
         "max_feed_bytes": MAX_FEED_BYTES,
         "decision_policy": "eligibility_gate_before_prediction_rules",
-        "minimum_odds": MIN_ODDS,
-        "required_markets": list(REQUIRED_MARKETS),
-        "note": "1X2 odds are not accepted as substitutes for 1X, 12 or Over 1.5 prices.",
+        "minimum_home_win_odds": MIN_ODDS,
+        "odds_market_used": "HOME_WIN_1X2",
+        "prediction_markets_deferred": ["1X", "12", "OVER_1_5"],
+        "note": "Only Home Win odds are checked at pre-prediction eligibility; 1X, 12 and Over 1.5 are deferred to the predictive engine.",
     }
 
 
@@ -261,17 +248,18 @@ async def scan(
             "REVIEW": sum(1 for f in fixtures if f.get("eligibility") == "REVIEW"),
             "EXCLUDED": sum(1 for f in fixtures if f.get("eligibility") == "EXCLUDED"),
         },
-        "minimum_odds": MIN_ODDS,
-        "required_markets": list(REQUIRED_MARKETS),
+        "minimum_home_win_odds": MIN_ODDS,
+        "odds_market_used": "HOME_WIN_1X2",
+        "prediction_markets_deferred": ["1X", "12", "OVER_1_5"],
         "decision_counts": decisions,
         "status_counts": statuses,
         "fixtures": fixtures,
         "important_limit": (
-            "The eligibility gate runs before prediction rules. Fixture-only FlashScore "
-            "text currently supplies 1X2 prices only; it does not supply the required "
-            "1X, 12 and Over 1.5 prices. Those missing prices exclude the fixture. "
-            "Even after eligibility passes, verified last-five form, goals, standings, "
-            "goal difference and shot data are still required before prediction decisions."
+            "Pre-prediction eligibility checks competition type/reliability and Home Win "
+            "odds >= 1.25 only. The first value in odds_1x2 is treated as Home Win. "
+            "1X, 12 and Over 1.5 are deferred to the predictive engine. Verified last-five "
+            "form, goals, standings, goal difference and shot data are still required "
+            "before prediction decisions. Unknown league status or reliability remains REVIEW."
         ),
     }
     return JSONResponse(report)
